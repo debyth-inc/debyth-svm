@@ -1,9 +1,9 @@
 use anchor_lang::prelude::*;
-use anchor_spl::token::{revoke, Mint, Revoke, Token, TokenAccount};
+use anchor_spl::token::{Mint, Token, TokenAccount};
 
 use crate::errors::MandateError;
 use crate::events::MandateCancelledEvent;
-use crate::state::Mandate;
+use crate::state::{Mandate, MandateStatus};
 
 #[derive(Accounts)]
 pub struct CancelMandate<'info> {
@@ -11,9 +11,11 @@ pub struct CancelMandate<'info> {
     #[account(mut)]
     pub authority: Signer<'info>,
 
-    /// User account (must sign if delegation is still active)
-    /// CHECK: Validated against mandate.user. If delegation active, must be signer.
-    pub user: AccountInfo<'info>,
+    /// Sender account (not required to sign - authority can cancel unilaterally)
+    pub sender: SystemAccount<'info>,
+
+    /// Recipient account
+    pub recipient: SystemAccount<'info>,
 
     #[account(
         mut,
@@ -21,6 +23,7 @@ pub struct CancelMandate<'info> {
         seeds = [b"mandate", authority.key().as_ref(), mandate.id.to_le_bytes().as_ref()],
         bump = mandate.bump,
         constraint = mandate.authority == authority.key() @ MandateError::InvalidAuthority,
+        constraint = mandate.sender == sender.key() @ MandateError::UnauthorizedSender,
     )]
     pub mandate: Account<'info, Mandate>,
 
@@ -29,10 +32,10 @@ pub struct CancelMandate<'info> {
     #[account(
         mut,
         associated_token::mint = mint,
-        associated_token::authority = mandate.user,
+        associated_token::authority = mandate.sender,
         associated_token::token_program = token_program,
     )]
-    pub user_token_account: Account<'info, TokenAccount>,
+    pub sender_token_account: Account<'info, TokenAccount>,
 
     pub token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
@@ -40,38 +43,22 @@ pub struct CancelMandate<'info> {
 
 impl<'info> CancelMandate<'info> {
     pub fn cancel(&mut self) -> Result<()> {
-        // Validate user account matches mandate
-        require!(
-            self.user.key() == self.mandate.user,
-            MandateError::InvalidTokenAccount
-        );
-
         let now = Clock::get()?.unix_timestamp;
 
-        // Try to revoke delegation if it still exists
-        // If delegation exists, user must sign to revoke
-        if self.user_token_account.delegate == Some(self.mandate.key()).into() {
-            // Delegate is still the mandate, user must sign to revoke
-            require!(
-                self.user.is_signer,
-                MandateError::UnauthorizedUser
-            );
+        // Update mandate status before closing
+        self.mandate.status = MandateStatus::Cancelled;
 
-            let cpi_program = self.token_program.to_account_info();
-            let cpi_accounts = Revoke {
-                source: self.user_token_account.to_account_info(),
-                authority: self.user.clone(),
-            };
-            let cpi_context = CpiContext::new(cpi_program, cpi_accounts);
-            revoke(cpi_context)?;
-        }
-        // If delegation was already revoked externally, we just close the account
+        // Note: We don't explicitly revoke the delegation here because:
+        // 1. Only the token account owner (sender) can revoke a delegation, not the delegate
+        // 2. When the mandate PDA is closed, it ceases to exist
+        // 3. A delegation to a non-existent account is effectively useless
+        // 4. The sender can always revoke the delegation themselves via their wallet
 
         // Emit cancellation event before account is closed
         emit!(MandateCancelledEvent {
             mandate_id: self.mandate.id,
-            user: self.user.key(),
-            authority: self.mandate.authority,
+            sender: self.sender.key(),
+            cancelled_by: self.authority.key(),
             timestamp: now,
         });
 
